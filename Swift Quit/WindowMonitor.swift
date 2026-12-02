@@ -25,7 +25,7 @@ final class WindowMonitor {
     // The frontmost app is polled on every tick, all other apps every few ticks.
     private static let pollInterval: TimeInterval = 0.5
     private static let backgroundPollEveryNthTick = 4
-    // After a Space change the window lists need a moment to settle.
+    // After a Space change or a pause the window lists need a moment to settle.
     private static let spaceChangeSettleTime: DispatchTimeInterval = .milliseconds(1500)
     private static let messagingTimeout: Float = 0.25
 
@@ -64,13 +64,35 @@ final class WindowMonitor {
     // treated as closed if it was seen in the same Space before.
     private var spaceEpoch = 0
     private var settleDeadline = DispatchTime.now()
-    private var isPaused = false
+    private var pauseReasons: Set<PauseReason> = []
 
     // Only touched on the main queue.
     private var timer: Timer?
     private var tick = 0
     private var notificationObservers: [NSObjectProtocol] = []
     private var mouseMonitor: Any?
+
+    /// While any of these hold, window lists are unreliable: locking or
+    /// unlocking the screen briefly orders out every app's windows.
+    private enum PauseReason: CaseIterable {
+        case displaysAsleep, sessionInactive, screenLocked, screenSaverRunning
+
+        /// The notifications that begin and end the pause.
+        var notifications: (center: NotificationCenter, begin: Notification.Name, end: Notification.Name) {
+            let workspace = NSWorkspace.shared.notificationCenter
+            let distributed = DistributedNotificationCenter.default()
+            switch self {
+            case .displaysAsleep:
+                return (workspace, NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification)
+            case .sessionInactive:
+                return (workspace, NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)
+            case .screenLocked:
+                return (distributed, Notification.Name("com.apple.screenIsLocked"), Notification.Name("com.apple.screenIsUnlocked"))
+            case .screenSaverRunning:
+                return (distributed, Notification.Name("com.apple.screensaver.didstart"), Notification.Name("com.apple.screensaver.didstop"))
+            }
+        }
+    }
 
     private init() {}
 
@@ -85,10 +107,14 @@ final class WindowMonitor {
             notificationObservers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main, using: handler))
         }
         observe(NSWorkspace.activeSpaceDidChangeNotification) { [weak self] _ in self?.spaceDidChange() }
-        observe(NSWorkspace.screensDidWakeNotification) { [weak self] _ in self?.setPaused(false) }
-        observe(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] _ in self?.setPaused(false) }
-        observe(NSWorkspace.screensDidSleepNotification) { [weak self] _ in self?.setPaused(true) }
-        observe(NSWorkspace.sessionDidResignActiveNotification) { [weak self] _ in self?.setPaused(true) }
+        for reason in PauseReason.allCases {
+            let (center, begin, end) = reason.notifications
+            for (name, paused) in [(begin, true), (end, false)] {
+                notificationObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.setPaused(paused, reason)
+                })
+            }
+        }
         observe(NSWorkspace.didDeactivateApplicationNotification) { [weak self] notification in
             // An app that just lost focus may have closed its last window.
             if let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
@@ -117,15 +143,22 @@ final class WindowMonitor {
     /// Re-reads the window list of an app and reports on the main queue whether
     /// it still has any window, either in the AX window list (including other
     /// Spaces it was seen on) or visible on screen according to the WindowServer.
+    /// While paused or settling it reports yes: a window counted as closed just
+    /// before a pause or Space change was reported may not have been closed.
     func hasWindows(processIdentifier: pid_t, completion: @escaping (Bool) -> Void) {
         guard let application = NSRunningApplication(processIdentifier: processIdentifier) else {
             completion(false)
             return
         }
         let snapshot = ApplicationSnapshot(processIdentifier: processIdentifier, isHidden: application.isHidden)
+        let orderedIn = WindowMonitor.orderedInWindowIdentifiers()
         queue.async {
+            if self.isPaused || self.isSettling {
+                DispatchQueue.main.async { completion(true) }
+                return
+            }
             let onScreen = WindowMonitor.onScreenWindows()
-            let knownWindowCount = self.update(snapshot, onScreen: onScreen)
+            let knownWindowCount = self.update(snapshot, orderedIn: orderedIn, onScreen: onScreen)
             // If the window list can't be read, assume the app still has windows.
             let hasWindows = (knownWindowCount ?? 1) > 0 || !(onScreen.frames[processIdentifier] ?? []).isEmpty
             DispatchQueue.main.async { completion(hasWindows) }
@@ -134,6 +167,7 @@ final class WindowMonitor {
 
     /// A short description of the windows the app reports, for the log.
     func describeWindows(processIdentifier: pid_t, completion: @escaping (String) -> Void) {
+        let orderedIn = WindowMonitor.orderedInWindowIdentifiers()
         queue.async {
             let onScreen = WindowMonitor.onScreenWindows()
             let element = self.trackedApplications[processIdentifier]?.element ?? AXUIElementCreateApplication(processIdentifier)
@@ -146,7 +180,8 @@ final class WindowMonitor {
                 AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subrole)
                 let frame = WindowMonitor.frame(of: window).map { "\(Int($0.width))x\(Int($0.height))" } ?? "?"
                 let state = WindowMonitor.isMinimized(window) ? "minimized"
-                    : WindowMonitor.isOnScreen(window, processIdentifier: processIdentifier, onScreen) ? "on screen" : "not on screen"
+                    : WindowMonitor.isOpen(window, orderedIn: orderedIn).map { $0 ? "ordered in" : "ordered out" }
+                    ?? (WindowMonitor.isOnScreen(window, processIdentifier: processIdentifier, onScreen) ? "on screen" : "not on screen")
                 return "\(subrole as? String ?? "?") \(frame) \(state)"
             }
             let known = self.trackedApplications[processIdentifier]?.windows.count ?? 0
@@ -169,6 +204,7 @@ final class WindowMonitor {
     private func poll(applications: [NSRunningApplication]) {
         // NSRunningApplication properties are updated on the main run loop,
         // so take the snapshot here and do the AX work in the background.
+        let orderedIn = WindowMonitor.orderedInWindowIdentifiers()
         let snapshots = applications
             .filter(WindowMonitor.shouldMonitor)
             .map { ApplicationSnapshot(processIdentifier: $0.processIdentifier, isHidden: $0.isHidden) }
@@ -178,7 +214,7 @@ final class WindowMonitor {
             let onScreen = WindowMonitor.onScreenWindows()
             for snapshot in snapshots {
                 let previousCount = self.trackedApplications[snapshot.processIdentifier]?.windows.count
-                guard let currentCount = self.update(snapshot, onScreen: onScreen) else { continue }
+                guard let currentCount = self.update(snapshot, orderedIn: orderedIn, onScreen: onScreen) else { continue }
                 if previousCount != currentCount {
                     log.debug("pid \(snapshot.processIdentifier, privacy: .public): \(previousCount ?? -1, privacy: .public) -> \(currentCount, privacy: .public) windows")
                 }
@@ -193,7 +229,7 @@ final class WindowMonitor {
 
     /// Updates the known windows of an app and returns how many it has, or nil
     /// if its window list couldn't be read (busy, still launching, no AX support).
-    private func update(_ snapshot: ApplicationSnapshot, onScreen: OnScreenWindows) -> Int? {
+    private func update(_ snapshot: ApplicationSnapshot, orderedIn: Set<CGWindowID>?, onScreen: OnScreenWindows) -> Int? {
         dispatchPrecondition(condition: .onQueue(queue))
         let processIdentifier = snapshot.processIdentifier
 
@@ -211,21 +247,22 @@ final class WindowMonitor {
         }
 
         let epoch = spaceEpoch
-        let isSettling = DispatchTime.now() < settleDeadline
+        let isSettling = self.isSettling
         // Hidden apps can report an empty window list; never treat that as closing.
         let keepMissingWindows = isSettling || snapshot.isHidden
 
         // Some apps keep a closed window in their window list (it is only
-        // ordered out), so the app never seems to lose its last window. The
-        // list only contains windows of the current Space, so a listed window
-        // that is neither on screen nor minimized is not a real window. Stage
-        // Manager keeps inactive windows off screen, so don't filter there.
+        // ordered out), so the app never seems to lose its last window. Only
+        // open windows count; see isOpen(_:orderedIn:). Without a window
+        // number, a listed window counts if it is on screen or minimized.
+        // Stage Manager keeps inactive windows off screen, so don't filter there.
         let currentWindows: [AXUIElement]
         if keepMissingWindows || WindowMonitor.isStageManagerEnabled() {
             currentWindows = listedWindows
         } else {
             currentWindows = listedWindows.filter { window in
-                WindowMonitor.isMinimized(window) || WindowMonitor.isOnScreen(window, processIdentifier: processIdentifier, onScreen)
+                WindowMonitor.isOpen(window, orderedIn: orderedIn)
+                    ?? (WindowMonitor.isMinimized(window) || WindowMonitor.isOnScreen(window, processIdentifier: processIdentifier, onScreen))
             }
         }
 
@@ -239,16 +276,15 @@ final class WindowMonitor {
             if WindowMonitor.isDestroyed(known.element) {
                 continue
             }
-            if listedWindows.contains(where: { CFEqual($0, known.element) }) {
-                // Listed in this Space but not shown: closed.
-                continue
+            // Without a window number, a window that is missing from the AX
+            // list of the current Space is kept only if it may be on another
+            // Space: not listed here, and last seen before a Space change.
+            let isOpen = keepMissingWindows
+                || (WindowMonitor.isOpen(known.element, orderedIn: orderedIn)
+                    ?? (!listedWindows.contains(where: { CFEqual($0, known.element) }) && known.lastSeenEpoch != epoch))
+            if isOpen {
+                updatedWindows.append(known)
             }
-            if !keepMissingWindows && known.lastSeenEpoch == epoch {
-                // Seen in this Space before and gone now: closed.
-                continue
-            }
-            // Probably on another Space.
-            updatedWindows.append(known)
         }
         for window in currentWindows where !updatedWindows.contains(where: { CFEqual($0.element, window) }) {
             updatedWindows.append(KnownWindow(element: window, lastSeenEpoch: isSettling ? -1 : epoch))
@@ -259,23 +295,37 @@ final class WindowMonitor {
     }
 
     private func spaceDidChange() {
-        let settleDeadline = DispatchTime.now() + WindowMonitor.spaceChangeSettleTime
+        queue.async { self.beginSettling() }
+    }
+
+    private func setPaused(_ paused: Bool, _ reason: PauseReason) {
         queue.async {
-            self.spaceEpoch += 1
-            self.settleDeadline = settleDeadline
+            if paused {
+                self.pauseReasons.insert(reason)
+            } else {
+                self.pauseReasons.remove(reason)
+            }
+            // The current Space may have changed meanwhile.
+            self.beginSettling()
         }
     }
 
-    private func setPaused(_ paused: Bool) {
-        let settleDeadline = DispatchTime.now() + WindowMonitor.spaceChangeSettleTime
-        queue.async {
-            self.isPaused = paused
-            if !paused {
-                // The current Space may have changed while the screen was off.
-                self.spaceEpoch += 1
-                self.settleDeadline = settleDeadline
-            }
-        }
+    /// Starts a new Space epoch and gives the window lists time to settle.
+    private func beginSettling() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        spaceEpoch += 1
+        settleDeadline = DispatchTime.now() + WindowMonitor.spaceChangeSettleTime
+    }
+
+    private var isSettling: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return DispatchTime.now() < settleDeadline
+    }
+
+    /// Also true once the screen is locked but before the notification arrives.
+    private var isPaused: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return !pauseReasons.isEmpty || WindowMonitor.isScreenLocked()
     }
 
     // MARK: - Close button clicks
@@ -322,17 +372,29 @@ final class WindowMonitor {
             && application.processIdentifier != ProcessInfo.processInfo.processIdentifier
     }
 
+    /// The app's AX windows. Safari and ChatGPT sometimes list their own
+    /// application element there; tracked as a window, it has no window number
+    /// and is never destroyed, so it would keep the app from quitting.
     private static func windows(of applicationElement: AXUIElement) -> [AXUIElement]? {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(applicationElement, kAXWindowsAttribute as CFString, &value)
         switch error {
         case .success:
-            return value as? [AXUIElement] ?? []
+            return (value as? [AXUIElement] ?? []).filter { !isApplication($0) }
         case .noValue:
             return []
         default:
             return nil
         }
+    }
+
+    /// Only a role read as application counts: reading the role of a real
+    /// window can time out while its app is busy (e.g. during a Space switch),
+    /// and dropping the window then would quit an app that still has windows.
+    private static func isApplication(_ element: AXUIElement) -> Bool {
+        var role: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success
+            && role as? String == kAXApplicationRole
     }
 
     private static func isDestroyed(_ windowElement: AXUIElement) -> Bool {
@@ -374,14 +436,40 @@ final class WindowMonitor {
         return unsafeBitCast(symbol, to: GetWindowFunction.self)
     }()
 
+    private static func windowIdentifier(of windowElement: AXUIElement) -> CGWindowID? {
+        guard let getWindowIdentifier else { return nil }
+        var identifier: CGWindowID = 0
+        guard getWindowIdentifier(windowElement, &identifier) == .success, identifier != 0 else { return nil }
+        return identifier
+    }
+
+    /// Windows ordered in on any Space, including covered ones. Minimized
+    /// windows and windows an app hides on close are ordered out. Nil if
+    /// unavailable.
+    private static func orderedInWindowIdentifiers() -> Set<CGWindowID>? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let numbers = NSWindow.windowNumbers(options: [.allApplications, .allSpaces]), !numbers.isEmpty else {
+            return nil
+        }
+        return Set(numbers.map { CGWindowID(truncatingIfNeeded: $0.intValue) })
+    }
+
+    /// Whether the window is open: ordered in on any Space, or minimized. Nil
+    /// if the window has no window number or `orderedIn` is unavailable.
+    ///
+    /// The WindowServer decides because the AX window list only has the
+    /// current Space's windows, and a window being moved by a Space switch is
+    /// off screen for about a second before the Space change is reported.
+    private static func isOpen(_ windowElement: AXUIElement, orderedIn: Set<CGWindowID>?) -> Bool? {
+        guard let orderedIn, let identifier = windowIdentifier(of: windowElement) else { return nil }
+        return orderedIn.contains(identifier) || isMinimized(windowElement)
+    }
+
     /// Whether the WindowServer shows the window on screen. Errs on the side
     /// of yes when the window can't be matched.
     private static func isOnScreen(_ windowElement: AXUIElement, processIdentifier: pid_t, _ onScreen: OnScreenWindows) -> Bool {
-        if let getWindowIdentifier {
-            var identifier: CGWindowID = 0
-            if getWindowIdentifier(windowElement, &identifier) == .success, identifier != 0 {
-                return onScreen.identifiers[processIdentifier]?.contains(identifier) == true
-            }
+        if let identifier = windowIdentifier(of: windowElement) {
+            return onScreen.identifiers[processIdentifier]?.contains(identifier) == true
         }
         guard let frame = frame(of: windowElement) else { return true }
         return (onScreen.frames[processIdentifier] ?? []).contains { bounds in
@@ -412,6 +500,11 @@ final class WindowMonitor {
             }
         }
         return result
+    }
+
+    private static func isScreenLocked() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
     }
 
     private static func isStageManagerEnabled() -> Bool {
