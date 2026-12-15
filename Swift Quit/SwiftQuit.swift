@@ -16,6 +16,10 @@ class SwiftQuit {
 
     private static var pendingTerminations = Set<pid_t>()
     private static var pendingHiddenTerminations = Set<pid_t>()
+    /// Apps asked to quit since their last close button click. An app may
+    /// decline to quit and show a confirmation alert instead; dismissing the
+    /// alert closes its last window again, and asking again would loop.
+    private static var quitRequested = Set<pid_t>()
 
     private static let excludedSystemApplicationPaths: Set<String> = [
         "/System/Library/CoreServices/Spotlight.app",
@@ -138,7 +142,13 @@ class SwiftQuit {
             lastWindowClosed(pid: processIdentifier)
         }
         monitor.onCloseButtonClicked = { processIdentifier in
+            quitRequested.remove(processIdentifier)
             closeButtonClicked(pid: processIdentifier)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { notification in
+            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                quitRequested.remove(app.processIdentifier)
+            }
         }
         monitor.start()
     }
@@ -246,7 +256,12 @@ class SwiftQuit {
         return URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
     }
 
+    /// Asks the app to quit at most once per close button click.
     class func terminateApplication(app: NSRunningApplication) {
+        guard quitRequested.insert(app.processIdentifier).inserted else {
+            log.notice("\(app.localizedName ?? "<no_name>", privacy: .public) was already asked to quit; waiting for its close button")
+            return
+        }
         log.notice("Quitting \(app.localizedName ?? "<no_name>", privacy: .public)")
         app.terminate()
     }
